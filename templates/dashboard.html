@@ -91,7 +91,7 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if p.last_price %}
+                        {% if p.last_price and p.last_price not in ('₹0', '0', '0.0', '₹0.0', 'N/A') %}
                             <span style="font-family:var(--font-mono); font-weight:600; color:var(--text-bright)">{{ p.last_price }}</span>
                         {% else %}
                             <span class="time-ago">—</span>

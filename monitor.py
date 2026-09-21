@@ -24,12 +24,26 @@ _bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode="HTML",
 
 
 def _parse_price(val) -> float | None:
-    """Extract numeric float price from string or int/float."""
-    if val is None or str(val).strip().upper() in ("N/A", "NONE", ""):
+    """Extract numeric positive float price from string or int/float.
+    Returns None if value is None, non-numeric, or <= 0.
+    """
+    if val is None:
         return None
-    cleaned = re.sub(r"[^\d.]", "", str(val))
+    if isinstance(val, (int, float)):
+        return float(val) if val > 0 else None
+
+    s = str(val).strip().upper()
+    if s in ("N/A", "NONE", "NULL", "NAN", "", "FALSE", "TRUE", "0", "0.0", "0.00"):
+        return None
+    if s.startswith("-") or "-" in s:
+        return None
+    cleaned = re.sub(r"[^\d.]", "", s)
+    if not cleaned or cleaned == ".":
+        return None
     try:
-        return float(cleaned) if cleaned else None
+        price = float(cleaned)
+        # Any price <= 0 is completely invalid for Flipkart retail products
+        return price if price > 0 else None
     except ValueError:
         return None
 
@@ -71,10 +85,27 @@ def _check_stock(url: str, pincode: str) -> dict | None:
                  .get("events", {})
                  .get("psi", {}))
 
-    available   = bool(tracking.get("pls", {}).get("isAvailable"))
-    pricing     = tracking.get("ppd", {})
-    final_price = str(pricing.get("finalPrice", "N/A"))
-    offer_price = str(pricing.get("nepPrice", "N/A"))
+    available = bool(tracking.get("pls", {}).get("isAvailable"))
+    pricing   = tracking.get("ppd", {})
+
+    # Extract price candidates
+    raw_final = pricing.get("finalPrice")
+    raw_nep   = pricing.get("nepPrice")
+    raw_fsp   = pricing.get("fsp")
+    raw_mrp   = pricing.get("mrp")
+
+    # Schema fallback if API tracking has no finalPrice
+    schema_price = None
+    if schema and isinstance(schema[0].get("offers"), dict):
+        schema_price = schema[0]["offers"].get("price")
+
+    # Parse and validate strictly positive prices
+    fp_val = _parse_price(raw_final) or _parse_price(raw_fsp) or _parse_price(schema_price) or _parse_price(raw_mrp)
+    nep_val = _parse_price(raw_nep)
+
+    final_price = str(fp_val) if fp_val is not None else "N/A"
+    # nepPrice of 0 or missing is not an offer price
+    offer_price = str(nep_val) if nep_val is not None else "N/A"
 
     return {
         "title":       title,
@@ -150,11 +181,12 @@ def _monitor_product(product_id: int, app):
                 if result:
                     op_num = _parse_price(result.get("offer_price"))
                     fp_num = _parse_price(result.get("final_price"))
-                    valid_nums = [p for p in (op_num, fp_num) if p is not None]
+                    # Strictly consider only positive prices (> 0)
+                    valid_nums = [p for p in (op_num, fp_num) if p is not None and p > 0]
                     eff_price = min(valid_nums) if valid_nums else None
                     result["effective_price"] = eff_price
 
-                    if eff_price is not None:
+                    if eff_price is not None and eff_price > 0:
                         if best_price_seen is None or eff_price < best_price_seen:
                             best_price_seen = eff_price
                             best_price_str = f"₹{int(eff_price):,}"
@@ -168,15 +200,20 @@ def _monitor_product(product_id: int, app):
             # Determine if alert condition is met
             should_alert = False
             if any_in_stock:
-                if target_price is not None:
-                    # Only alert if an in-stock offer price meets or beats the target
+                if target_price is not None and target_price > 0:
+                    # STRICT check: Must have at least one in-stock result with a valid price > 0 that is <= target_price
                     qualifying = [
                         r for r in stock_results
-                        if r.get("effective_price") is not None and r["effective_price"] <= target_price
+                        if r.get("effective_price") is not None
+                        and r["effective_price"] > 0
+                        and r["effective_price"] <= target_price
                     ]
                     should_alert = len(qualifying) > 0
-                else:
+                elif target_price is None:
+                    # General alert: In stock without price threshold
                     should_alert = True
+                else:
+                    should_alert = False
 
             # ── Update DB status & last observed price ───────────────────
             with app.app_context():
@@ -184,7 +221,7 @@ def _monitor_product(product_id: int, app):
                 if product:
                     product.last_checked = now
                     product.last_status  = "in_stock" if any_in_stock else "out_of_stock"
-                    if best_price_str:
+                    if best_price_str and best_price_seen is not None and best_price_seen > 0:
                         product.last_price = best_price_str
                     db.session.commit()
 
@@ -198,12 +235,33 @@ def _monitor_product(product_id: int, app):
                 price_tag = f" [≤ ₹{int(target_price):,}]" if target_price else ""
                 lines = [f"<b>🟢 [In Stock{price_tag}] {title}</b>\n"]
                 if target_price:
-                    lines.append(f"🎯 <b>Price Target Met:</b> ≤ ₹{int(target_price):,} (Observed: {best_price_str or 'N/A'})\n")
+                    lines.append(f"🎯 <b>Price Target Met:</b> ≤ ₹{int(target_price):,} (Observed: {best_price_str or 'Check site'})\n")
+
                 for r in stock_results:
-                    lines.append(
-                        f"📍 {r['pincode']}  —  LP: ₹{r['final_price']} | "
-                        f"Offers: ₹{r['offer_price']}"
+                    fp = r.get("final_price", "N/A")
+                    op = r.get("offer_price", "N/A")
+                    fp_num = _parse_price(fp)
+                    op_num = _parse_price(op)
+
+                    is_target_hit = (
+                        target_price is not None
+                        and r.get("effective_price") is not None
+                        and r["effective_price"] > 0
+                        and r["effective_price"] <= target_price
                     )
+                    hit_badge = " 🎯" if is_target_hit else ""
+
+                    if op_num and fp_num and op_num < fp_num:
+                        price_desc = f"LP: ₹{int(fp_num):,} | Offers: ₹{int(op_num):,}"
+                    elif op_num:
+                        price_desc = f"Price: ₹{int(op_num):,}"
+                    elif fp_num:
+                        price_desc = f"Price: ₹{int(fp_num):,}"
+                    else:
+                        price_desc = "Price: Check site"
+
+                    lines.append(f"📍 {r['pincode']}  —  {price_desc}{hit_badge}")
+
                 lines.append(f"\n{product_url}")
                 _send_alerts("\n".join(lines), app)
                 time.sleep(cooldown)

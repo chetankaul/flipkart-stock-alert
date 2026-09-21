@@ -40,14 +40,16 @@ def add():
 
     price_val = None
     if target_price:
-        try:
-            price_val = float(target_price)
-            if price_val <= 0:
-                flash("Target price must be greater than 0.", "error")
+        cleaned = re.sub(r"[^\d.]", "", target_price)
+        if cleaned:
+            try:
+                price_val = float(cleaned)
+                if price_val <= 0:
+                    flash("Target price must be greater than 0.", "error")
+                    return redirect(url_for("products.index"))
+            except ValueError:
+                flash("Invalid target price. Please enter a valid number.", "error")
                 return redirect(url_for("products.index"))
-        except ValueError:
-            flash("Invalid target price. Please enter a valid number.", "error")
-            return redirect(url_for("products.index"))
 
     db.session.add(Product(url=url, label=label, target_price=price_val))
     db.session.commit()
@@ -74,15 +76,19 @@ def edit(pid):
     product.label = label
 
     if target_price:
-        try:
-            price_val = float(target_price)
-            if price_val <= 0:
-                flash("Target price must be greater than 0.", "error")
+        cleaned = re.sub(r"[^\d.]", "", target_price)
+        if cleaned:
+            try:
+                price_val = float(cleaned)
+                if price_val <= 0:
+                    flash("Target price must be greater than 0.", "error")
+                    return redirect(url_for("products.index"))
+                product.target_price = price_val
+            except ValueError:
+                flash("Invalid target price. Please enter a valid number.", "error")
                 return redirect(url_for("products.index"))
-            product.target_price = price_val
-        except ValueError:
-            flash("Invalid target price. Please enter a valid number.", "error")
-            return redirect(url_for("products.index"))
+        else:
+            product.target_price = None
     else:
         product.target_price = None
 

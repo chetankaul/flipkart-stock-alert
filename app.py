@@ -94,6 +94,9 @@ def _migrate_db():
         if "last_price" not in column_names:
             conn.execute(sa.text("ALTER TABLE products ADD COLUMN last_price VARCHAR(32)"))
             conn.commit()
+        # Clean up any legacy 0 or invalid prices stored from earlier runs
+        conn.execute(sa.text("UPDATE products SET last_price = NULL WHERE last_price IN ('0', '₹0', '₹0.0', '0.0', 'N/A', 'None')"))
+        conn.commit()
 
 
 def _seed_defaults():
